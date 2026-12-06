@@ -149,6 +149,9 @@ def describe_plaintext(pt: bytes) -> str:
                             else f"unix={ts}"
                         )
                         out.append(f"  🕒 體脂計時間 ({siid}.{piid}): {dt_txt} (unix={ts}, 誤差 {drift:+d} 秒)")
+                    elif len(rest) == 2:
+                        status_val = int.from_bytes(rest, "little", signed=True)
+                        out.append(f"  siid={siid} piid={piid} status={status_val} (raw={rest.hex()})")
                     else:
                         out.append(f"  siid={siid} piid={piid} raw={rest.hex()}")
                 elif siid == 13 and piid == 6 and len(rest) == 2:
@@ -157,6 +160,9 @@ def describe_plaintext(pt: bytes) -> str:
                 elif siid == 9 and piid == 3 and len(rest) == 2:
                     code, val = rest[0], rest[1]
                     out.append(f"  ★ siid 9 (offline-data) / piid 3 (offline-data-count): status={code} [離線資料筆數 = {val}]")
+                elif len(rest) == 2:
+                    status_val = int.from_bytes(rest, "little", signed=True)
+                    out.append(f"  siid={siid} piid={piid} status={status_val} (raw={rest.hex()})")
                 else:
                     out.append(f"  siid={siid} piid={piid} raw={rest.hex()}")
             else:
@@ -184,12 +190,19 @@ def describe_plaintext(pt: bytes) -> str:
             if n == 1 and len(rest) >= 4:
                 siid = rest[0]
                 piid = rest[1] | (rest[2] << 8)
-                code = rest[3]
+                tick_val = None
+                if len(rest) >= 5:
+                    code = int.from_bytes(rest[3:5], "little", signed=True)
+                    if len(rest) >= 11 and (rest[5] | (rest[6] << 8)) == 0x5004:
+                        tick_val = int.from_bytes(rest[7:11], "little")
+                else:
+                    code = rest[3]
                 if (siid, piid) in {(2, 3), (13, 4)}:
+                    tick_info = f", device_tick={tick_val}" if tick_val is not None else ""
                     if code == 0:
-                        out.append(f"  ✅ 對時指令已被接受 (siid {siid}.{piid}, code=0)")
+                        out.append(f"  ✅ 對時成功 (siid {siid}.{piid}, code=0{tick_info})")
                     else:
-                        out.append(f"  ⚠️ 對時回應 (siid {siid}.{piid}, code={code}, raw={rest.hex()})")
+                        out.append(f"  ⚠️ 對時回應 (siid {siid}.{piid}, code={code}{tick_info}, raw={rest.hex()})")
                 else:
                     out.append(f"  siid={siid} piid={piid} code={code}")
 
@@ -516,33 +529,22 @@ async def main() -> None:
     log.w(f"device frame type = {prober.rx_type}")
 
     # 1. 先抓取離線歷史資料（校正時間前先同步，避免影響舊紀錄比對）
-    # 2. 讀取對時前時鐘 -> 寫入電腦目前 Unix 時間 -> 讀回對時後時鐘驗證
-    pre_clock_steps = [
-        ("action 9.1 request all offline data (with param only_count=0)",
-         bytes([0x05, 9, 1, 0, 1, 4, 0, 1, 0x10, 0]), 2.5),
-        ("get_prop 2.3 (Scale Current Time)", _build_get_prop(2, 3), 1.2),
-        ("get_prop 13.4 (syncinfo current-time)", _build_get_prop(13, 4), 1.2),
-    ]
+    # 2. 寫入電腦目前 Unix 時間至 siid 2.3 (Scale Current Time) 完成自動對時
+    if client.is_connected:
+        await prober.send(
+            "action 9.1 request all offline data (with param only_count=0)",
+            bytes([0x05, 9, 1, 0, 1, 4, 0, 1, 0x10, 0]),
+            VEND1A,
+        )
+        await asyncio.sleep(2.5)
 
-    async def run_steps(steps: list[tuple[str, bytes, float]]) -> bool:
-        for label, body, delay in steps:
-            if not client.is_connected:
-                log.w("體脂計已斷線")
-                return False
-            await prober.send(label, body, VEND1A)
-            await asyncio.sleep(delay)
-        return True
-
-    if await run_steps(pre_clock_steps) and client.is_connected:
+    if client.is_connected:
         now_ts = int(time.time())
         log.w(f"🕒 正在校正體脂計時鐘 -> {datetime.fromtimestamp(now_ts):%Y-%m-%d %H:%M:%S} (unix={now_ts})")
-        sync_and_verify_steps = [
-            ("set_prop 2.3 (Scale Current Time)", _build_set_uint32_prop(2, 3, now_ts), 1.2),
-            ("set_prop 13.4 (syncinfo current-time)", _build_set_uint32_prop(13, 4, now_ts), 1.2),
-            ("get_prop 2.3 (Scale Current Time after sync)", _build_get_prop(2, 3), 1.2),
-            ("get_prop 13.4 (syncinfo current-time after sync)", _build_get_prop(13, 4), 1.2),
-        ]
-        await run_steps(sync_and_verify_steps)
+        await prober.send("set_prop 2.3 (Scale Current Time)", _build_set_uint32_prop(2, 3, now_ts), VEND1A)
+        await asyncio.sleep(1.5)
+    else:
+        log.w("體脂計已斷線")
 
     log.w(f"試探送出完畢，持續監聽 {LISTEN_AFTER_PROBES_SEC} 秒 ...")
     for _ in range(LISTEN_AFTER_PROBES_SEC):
