@@ -141,7 +141,27 @@ def describe_plaintext(pt: bytes) -> str:
                 if siid == 8 and iid == 1:
                     out.append(f"  [即時線上體重] piid={piid}: {txt} kg")
                 elif siid == 8 and iid == 2:
-                    out.append(f"  [即時測量完成] piid={piid}: {txt}")
+                    extra = ""
+                    p = txt.split(",")
+                    if len(p) >= 8:
+                        try:
+                            w = int(p[3]) / 10
+                            ts = int(p[6])
+                            dt_str = (
+                                datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S")
+                                if ts > 1577836800
+                                else f"ts={ts}"
+                            )
+                            imp = int(p[-2]) / 10 if int(p[-2]) > 0 else None
+                            imp_low = int(p[-1]) / 10 if int(p[-1]) > 0 else None
+                            imp_info = f"阻抗={imp:.1f}Ω / {imp_low:.1f}Ω" if imp else "無阻抗(僅測重)"
+                            if w < 50.0:
+                                extra = f"\n      ⚠️ [即時測量誤測忽略] 時間={dt_str} | 體重={w:.1f}kg (< 50kg 門檻不予保留)"
+                            else:
+                                extra = f"\n      ★ [即時完整測量] 時間={dt_str} | 體重={w:.1f}kg | {imp_info}"
+                        except Exception:
+                            pass
+                    out.append(f"  [即時測量完成] piid={piid}: {txt}{extra}")
                 elif siid == 9 and iid == 1:
                     recs_parsed = []
                     for raw_rec in txt.split("_"):
@@ -188,10 +208,62 @@ class Prober:
         self.rx_type: int | None = None
         self.decrypted_count = 0
 
-    def _maybe_save_offline(self, pt: bytes) -> None:
+    def _save_record(
+        self,
+        dt_str: str,
+        weight: float,
+        imp: float | None,
+        imp_low: float | None,
+        raw_rec: str,
+    ) -> bool:
+        """檢核體重門檻並寫入 SQLite / CSV / JSON（含重複檢查）。"""
+        assert self.storage is not None and self.user_mgr is not None
+        if weight < 50.0:
+            self.log.w(f"   ⚠️ [跳過誤測數據] 體重 {weight:.1f}kg < 50kg 門檻，不予保留")
+            return False
+
+        with sqlite3.connect(self.storage.db_path) as conn:
+            c = conn.cursor()
+            c.execute("SELECT id FROM measurements WHERE timestamp = ? AND weight_kg = ?", (dt_str, weight))
+            if c.fetchone():
+                return False
+
+        matched_user = self.user_mgr.find_user_by_weight(weight)
+        user_name = matched_user.get("name") if matched_user else "未登錄"
+        user_id = matched_user.get("id") if matched_user else None
+
+        metrics = {}
+        if matched_user and imp:
+            metrics = self.user_mgr.calculate_metrics(weight, imp, matched_user, impedance_low=imp_low)
+
+        rec = {
+            "timestamp_str": dt_str,
+            "user_id": user_id,
+            "user_name": user_name,
+            "weight_kg": weight,
+            "impedance_ohm": imp,
+            "impedance_low_ohm": imp_low,
+            "bmi": metrics.get("bmi"),
+            "fat_percent": metrics.get("fat_percent"),
+            "water_percent": metrics.get("water_percent"),
+            "muscle_mass_kg": metrics.get("muscle_mass_kg"),
+            "bone_mass_kg": metrics.get("bone_mass_kg"),
+            "visceral_fat": metrics.get("visceral_fat"),
+            "bmr_kcal_day": metrics.get("bmr_kcal_day"),
+            "protein_percent": metrics.get("protein_percent"),
+            "metabolic_age_years": metrics.get("metabolic_age_years"),
+            "body_type_name": metrics.get("body_type_name"),
+            "ideal_weight_kg": metrics.get("ideal_weight_kg"),
+            "raw_data": raw_rec,
+        }
+        self.storage.save_measurement(rec)
+        return True
+
+    def _maybe_save_measurement(self, pt: bytes) -> None:
         if not self.storage or not self.user_mgr or len(pt) < 9:
             return
         op, siid, eiid = pt[4], pt[5], pt[6] | (pt[7] << 8)
+
         if op == 0x07 and siid == 9 and eiid == 1:
             saved_cnt = 0
             for piid, typ, val in _iter_event_params(pt):
@@ -213,56 +285,39 @@ class Prober:
                 for ts, weight, p, raw_rec in sorted(parsed_records, key=lambda x: x[0]):
                     try:
                         dt_str = datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S")
-
-                        # 過濾誤測數據：小於 50kg 視為碰觸或物品放置，不予保留
-                        if weight < 50.0:
-                            self.log.w(f"   ⚠️ [跳過誤測數據] 體重 {weight:.1f}kg < 50kg 門檻，不予保留")
-                            continue
-
                         imp = int(p[31]) / 10 if len(p) > 31 and int(p[31]) > 0 else None
                         imp_low = int(p[32]) / 10 if len(p) > 32 and int(p[32]) > 0 else None
-
-                        # 檢查資料庫防重複
-                        with sqlite3.connect(self.storage.db_path) as conn:
-                            c = conn.cursor()
-                            c.execute("SELECT id FROM measurements WHERE timestamp = ? AND weight_kg = ?", (dt_str, weight))
-                            if c.fetchone():
-                                continue
-
-                        matched_user = self.user_mgr.find_user_by_weight(weight)
-                        user_name = matched_user.get("name") if matched_user else "未登錄"
-                        user_id = matched_user.get("id") if matched_user else None
-
-                        metrics = {}
-                        if matched_user and imp:
-                            metrics = self.user_mgr.calculate_metrics(weight, imp, matched_user, impedance_low=imp_low)
-
-                        rec = {
-                            "timestamp_str": dt_str,
-                            "user_id": user_id,
-                            "user_name": user_name,
-                            "weight_kg": weight,
-                            "impedance_ohm": imp,
-                            "impedance_low_ohm": imp_low,
-                            "bmi": metrics.get("bmi"),
-                            "fat_percent": metrics.get("fat_percent"),
-                            "water_percent": metrics.get("water_percent"),
-                            "muscle_mass_kg": metrics.get("muscle_mass_kg"),
-                            "bone_mass_kg": metrics.get("bone_mass_kg"),
-                            "visceral_fat": metrics.get("visceral_fat"),
-                            "bmr_kcal_day": metrics.get("bmr_kcal_day"),
-                            "protein_percent": metrics.get("protein_percent"),
-                            "metabolic_age_years": metrics.get("metabolic_age_years"),
-                            "body_type_name": metrics.get("body_type_name"),
-                            "ideal_weight_kg": metrics.get("ideal_weight_kg"),
-                            "raw_data": raw_rec
-                        }
-                        self.storage.save_measurement(rec)
-                        saved_cnt += 1
+                        if self._save_record(dt_str, weight, imp, imp_low, raw_rec):
+                            saved_cnt += 1
                     except Exception as e:
                         self.log.w(f"   [儲存離線資料異常]: {e}")
             if saved_cnt > 0:
                 self.log.w(f"   💾 [自動入庫] 已成功將 {saved_cnt} 筆離線歷史數據寫入資料庫與儀表板！")
+
+        elif op == 0x07 and siid == 8 and eiid == 2:
+            for piid, typ, val in _iter_event_params(pt):
+                if piid != 2 or typ != 0xA:
+                    continue
+                txt = val.decode("ascii", errors="replace").rstrip("\x00").strip()
+                p = txt.split(",")
+                if len(p) < 8:
+                    continue
+                try:
+                    weight = int(p[3]) / 10
+                    ts = int(p[6])
+                    dt_str = (
+                        datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S")
+                        if ts > 1577836800
+                        else datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                    )
+                    imp_raw = int(p[-2])
+                    imp_low_raw = int(p[-1])
+                    imp = imp_raw / 10 if imp_raw > 0 else None
+                    imp_low = imp_low_raw / 10 if imp_low_raw > 0 else None
+                    if self._save_record(dt_str, weight, imp, imp_low, txt):
+                        self.log.w("   💾 [自動入庫] 已成功將即時測量數據寫入資料庫與儀表板！")
+                except Exception as e:
+                    self.log.w(f"   [儲存即時資料異常]: {e}")
 
     # ---------- 接收 (device -> app) ----------
     async def pump(self, uuid: str, q: asyncio.Queue[bytes]) -> None:
@@ -290,7 +345,7 @@ class Prober:
                     else:
                         self.decrypted_count += 1
                         self.log.w(f"<- {name} PLAINTEXT {pt.hex()}\n    {describe_plaintext(pt)}")
-                        self._maybe_save_offline(pt)
+                        self._maybe_save_measurement(pt)
                     await self.client.write_gatt_char(uuid, RCV_OK, response=False)
                     expected, buf = 0, b""
                 continue

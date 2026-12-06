@@ -1,5 +1,26 @@
 window.MEASUREMENTS_DATA = [
   {
+    "id": 11,
+    "timestamp": "2026-12-07 00:55:34",
+    "user_id": 1,
+    "user_name": "User1",
+    "weight_kg": 79.7,
+    "impedance_ohm": 415.0,
+    "impedance_low_ohm": 378.0,
+    "bmi": 26.3,
+    "fat_percent": 24.5,
+    "water_percent": 56.5,
+    "muscle_mass_kg": 57.9,
+    "bone_mass_kg": 2.29,
+    "visceral_fat": 9.0,
+    "bmr_kcal_day": 1705,
+    "protein_percent": 14.7,
+    "metabolic_age_years": 47,
+    "body_type_name": "肥胖",
+    "ideal_weight_kg": 65.8,
+    "raw_data": "0,0,1,797,0,2,1796576134,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,4150,3780"
+  },
+  {
     "id": 10,
     "timestamp": "2026-12-02 08:17:32",
     "user_id": 1,
