@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import asyncio
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -66,6 +67,17 @@ OP_NAMES = {
     0x06: "action_rsp?", 0x07: "event?",
 }
 CHAR_NAMES = {CMTP: "CMTP(1b)", VEND1A: "VEND1A(1a)", VEND1C: "VEND1C(1c)"}
+
+
+def _build_get_prop(siid: int, piid: int) -> bytes:
+    return bytes([0x00, 0x01, siid, piid & 0xFF, (piid >> 8) & 0xFF])
+
+
+def _build_set_uint32_prop(siid: int, piid: int, value: int) -> bytes:
+    return (
+        bytes([0x02, 0x01, siid, piid & 0xFF, (piid >> 8) & 0xFF, 0x04, 0x50])
+        + int(value).to_bytes(4, "little")
+    )
 
 
 class Logger:
@@ -115,21 +127,71 @@ def describe_plaintext(pt: bytes) -> str:
         if op == 0x01 and len(pt) >= 6:
             n = pt[5]
             out.append(f"get_property_rsp: nparam={n}")
-            i = 6
-            for _ in range(n):
-                if i + 4 > len(pt):
-                    break
-                siid = pt[i]
-                piid = pt[i + 1] | (pt[i + 2] << 8)
-                code = pt[i + 3]
-                val = pt[i + 4] if i + 4 < len(pt) else 0
-                if siid == 13 and piid == 6:
+            if n == 1 and len(pt) >= 9:
+                siid = pt[6]
+                piid = pt[7] | (pt[8] << 8)
+                rest = pt[9:]
+                if (siid, piid) in {(2, 3), (13, 4)}:
+                    ts = None
+                    if len(rest) >= 7 and rest[0] == 0 and (rest[1] | (rest[2] << 8)) == 0x5004:
+                        ts = int.from_bytes(rest[3:7], "little")
+                    elif len(rest) >= 6 and (rest[0] | (rest[1] << 8)) == 0x5004:
+                        ts = int.from_bytes(rest[2:6], "little")
+                    elif len(rest) == 5 and rest[0] == 0:
+                        ts = int.from_bytes(rest[1:5], "little")
+                    elif len(rest) == 4:
+                        ts = int.from_bytes(rest[0:4], "little")
+                    if ts is not None:
+                        drift = ts - int(time.time())
+                        dt_txt = (
+                            f"{datetime.fromtimestamp(ts):%Y-%m-%d %H:%M:%S}"
+                            if ts > 1577836800
+                            else f"unix={ts}"
+                        )
+                        out.append(f"  🕒 體脂計時間 ({siid}.{piid}): {dt_txt} (unix={ts}, 誤差 {drift:+d} 秒)")
+                    else:
+                        out.append(f"  siid={siid} piid={piid} raw={rest.hex()}")
+                elif siid == 13 and piid == 6 and len(rest) == 2:
+                    code, val = rest[0], rest[1]
                     out.append(f"  ★ siid 13 (syncinfo) / piid 6 (offline-msg-cnt): status={code} [秤內離線訊息筆數 = {val}]")
-                elif siid == 9 and piid == 3:
+                elif siid == 9 and piid == 3 and len(rest) == 2:
+                    code, val = rest[0], rest[1]
                     out.append(f"  ★ siid 9 (offline-data) / piid 3 (offline-data-count): status={code} [離線資料筆數 = {val}]")
                 else:
-                    out.append(f"  siid={siid} piid={piid} code={code} val={val}")
-                i += 5
+                    out.append(f"  siid={siid} piid={piid} raw={rest.hex()}")
+            else:
+                i = 6
+                for _ in range(n):
+                    if i + 4 > len(pt):
+                        break
+                    siid = pt[i]
+                    piid = pt[i + 1] | (pt[i + 2] << 8)
+                    code = pt[i + 3]
+                    val = pt[i + 4] if i + 4 < len(pt) else 0
+                    if siid == 13 and piid == 6:
+                        out.append(f"  ★ siid 13 (syncinfo) / piid 6 (offline-msg-cnt): status={code} [秤內離線訊息筆數 = {val}]")
+                    elif siid == 9 and piid == 3:
+                        out.append(f"  ★ siid 9 (offline-data) / piid 3 (offline-data-count): status={code} [離線資料筆數 = {val}]")
+                    else:
+                        out.append(f"  siid={siid} piid={piid} code={code} val={val}")
+                    i += 5
+
+        # 0x03: set_property_rsp
+        elif op == 0x03 and len(pt) >= 6:
+            n = pt[5]
+            rest = pt[6:]
+            out.append(f"set_property_rsp: nparam={n} raw={rest.hex()}")
+            if n == 1 and len(rest) >= 4:
+                siid = rest[0]
+                piid = rest[1] | (rest[2] << 8)
+                code = rest[3]
+                if (siid, piid) in {(2, 3), (13, 4)}:
+                    if code == 0:
+                        out.append(f"  ✅ 對時指令已被接受 (siid {siid}.{piid}, code=0)")
+                    else:
+                        out.append(f"  ⚠️ 對時回應 (siid {siid}.{piid}, code={code}, raw={rest.hex()})")
+                else:
+                    out.append(f"  siid={siid} piid={piid} code={code}")
 
         # 0x05 / 0x06 / 0x07: action / action_rsp / event
         elif op in (0x05, 0x06, 0x07) and len(pt) >= 9:
@@ -453,25 +515,34 @@ async def main() -> None:
     await asyncio.sleep(3)
     log.w(f"device frame type = {prober.rx_type}")
 
-    # 試探清單（經實證：TX 指令傳送通道為 VEND1A，秤端會於 CMTP 進行回應）
-    probes = [
-        # 1. 查詢秤內離線暫存筆數 (siid 13 / piid 6)
-        ("get_prop 13.6 (offline count)", bytes([0x00, 0x01, 13, 6, 0])),
-        # 2. 請求回報所有離線歷史資料 (siid 9 / action 1, in=[piid 4 = 0])
+    # 1. 先抓取離線歷史資料（校正時間前先同步，避免影響舊紀錄比對）
+    # 2. 讀取對時前時鐘 -> 寫入電腦目前 Unix 時間 -> 讀回對時後時鐘驗證
+    pre_clock_steps = [
         ("action 9.1 request all offline data (with param only_count=0)",
-         bytes([0x05, 9, 1, 0, 1, 4, 0, 1, 0x10, 0])),
-        # 3. 備用測試：action 9.1 (無參數)
-        ("action 9.1 request offline data (no param)", bytes([0x05, 9, 1, 0, 0])),
-        # 4. 連線後同步 (siid 13 / action 1)
-        ("action 13.1 sync", bytes([0x05, 13, 1, 0, 0])),
+         bytes([0x05, 9, 1, 0, 1, 4, 0, 1, 0x10, 0]), 2.5),
+        ("get_prop 2.3 (Scale Current Time)", _build_get_prop(2, 3), 1.2),
+        ("get_prop 13.4 (syncinfo current-time)", _build_get_prop(13, 4), 1.2),
     ]
 
-    for label, body in probes:
-        if not client.is_connected:
-            log.w("體脂計已斷線")
-            break
-        await prober.send(label, body, VEND1A)
-        await asyncio.sleep(2.0)  # 給秤處理與回傳時間
+    async def run_steps(steps: list[tuple[str, bytes, float]]) -> bool:
+        for label, body, delay in steps:
+            if not client.is_connected:
+                log.w("體脂計已斷線")
+                return False
+            await prober.send(label, body, VEND1A)
+            await asyncio.sleep(delay)
+        return True
+
+    if await run_steps(pre_clock_steps) and client.is_connected:
+        now_ts = int(time.time())
+        log.w(f"🕒 正在校正體脂計時鐘 -> {datetime.fromtimestamp(now_ts):%Y-%m-%d %H:%M:%S} (unix={now_ts})")
+        sync_and_verify_steps = [
+            ("set_prop 2.3 (Scale Current Time)", _build_set_uint32_prop(2, 3, now_ts), 1.2),
+            ("set_prop 13.4 (syncinfo current-time)", _build_set_uint32_prop(13, 4, now_ts), 1.2),
+            ("get_prop 2.3 (Scale Current Time after sync)", _build_get_prop(2, 3), 1.2),
+            ("get_prop 13.4 (syncinfo current-time after sync)", _build_get_prop(13, 4), 1.2),
+        ]
+        await run_steps(sync_and_verify_steps)
 
     log.w(f"試探送出完畢，持續監聽 {LISTEN_AFTER_PROBES_SEC} 秒 ...")
     for _ in range(LISTEN_AFTER_PROBES_SEC):
