@@ -81,12 +81,33 @@ class Logger:
         self.f.flush()
 
 
+def _iter_event_params(pt: bytes) -> list[tuple[int, int, bytes]]:
+    if len(pt) < 9:
+        return []
+    n = pt[8]
+    params: list[tuple[int, int, bytes]] = []
+    i = 9
+    for _ in range(n):
+        if i + 4 > len(pt):
+            break
+        piid = pt[i] | (pt[i + 1] << 8)
+        tl = pt[i + 2] | (pt[i + 3] << 8)
+        typ, ln = tl >> 12, tl & 0x0FFF
+        val = pt[i + 4:i + 4 + ln]
+        params.append((piid, typ, val))
+        i += 4 + ln
+    return params
+
+
 def describe_plaintext(pt: bytes) -> str:
     """解析 MIoT 明文並給予詳細語意說明。"""
     try:
         if len(pt) < 5:
             return f"raw hex: {pt.hex()} (too short)"
-        ll, flag, seq, op = pt[0], pt[1], pt[2] | (pt[3] << 8), pt[4]
+        ll = pt[0] | ((pt[1] & 0x0F) << 8)
+        flag = pt[1] & 0xF0
+        seq = pt[2] | (pt[3] << 8)
+        op = pt[4]
         out = [f"len={ll}(actual {len(pt)}) flag=0x{flag:02x} seq={seq} "
                f"op=0x{op:02x}({OP_NAMES.get(op, '?')})"]
 
@@ -114,14 +135,8 @@ def describe_plaintext(pt: bytes) -> str:
         elif op in (0x05, 0x06, 0x07) and len(pt) >= 9:
             siid, iid, n = pt[5], pt[6] | (pt[7] << 8), pt[8]
             out.append(f"siid={siid} iid={iid} nparam={n}")
-            i = 9
-            for _ in range(n):
-                if i + 4 > len(pt):
-                    break
-                piid = pt[i] | (pt[i + 1] << 8)
-                tl = pt[i + 2] | (pt[i + 3] << 8)
-                typ, ln = tl >> 12, tl & 0x0FFF
-                val = pt[i + 4:i + 4 + ln]
+            for piid, typ, val in _iter_event_params(pt):
+                ln = len(val)
                 txt = val.decode("ascii", "replace") if typ == 0xA else val.hex()
                 if siid == 8 and iid == 1:
                     out.append(f"  [即時線上體重] piid={piid}: {txt} kg")
@@ -153,7 +168,6 @@ def describe_plaintext(pt: bytes) -> str:
                     out.append(f"  [離線歷史筆數回報] piid={piid}: {txt}")
                 else:
                     out.append(f"  piid={piid} type=0x{typ:x} len={ln} value={txt}")
-                i += 4 + ln
         return "\n    ".join(out)
     except Exception as exc:  # noqa: BLE001
         return f"parse error: {exc} raw={pt.hex()}"
@@ -179,68 +193,74 @@ class Prober:
             return
         op, siid, eiid = pt[4], pt[5], pt[6] | (pt[7] << 8)
         if op == 0x07 and siid == 9 and eiid == 1:
-            idx = pt.find(b"\xa0")
-            if idx < 0:
-                return
-            txt = pt[idx + 1:].decode("ascii", errors="replace").rstrip("\x00").strip()
             saved_cnt = 0
-            for raw_rec in txt.split("_"):
-                p = raw_rec.split(",")
-                if len(p) < 8:
+            for piid, typ, val in _iter_event_params(pt):
+                if piid != 1 or typ != 0xA:
                     continue
-                try:
-                    idx_num = int(p[0])
-                    weight = int(p[4]) / 10
-                    ts = int(p[7])
-                    dt_str = datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S")
-
-                    # 過濾誤測數據：小於 50kg 視為碰觸或物品放置，不予保留
-                    if weight < 50.0:
-                        self.log.w(f"   ⚠️ [跳過誤測數據] 體重 {weight:.1f}kg < 50kg 門檻，不予保留")
+                txt = val.decode("ascii", errors="replace").rstrip("\x00").strip()
+                parsed_records = []
+                for raw_rec in txt.split("_"):
+                    p = raw_rec.split(",")
+                    if len(p) < 8:
                         continue
+                    try:
+                        weight = int(p[4]) / 10
+                        ts = int(p[7])
+                        parsed_records.append((ts, weight, p, raw_rec))
+                    except Exception as e:
+                        self.log.w(f"   [解析離線資料異常]: {e}")
 
-                    imp = int(p[31]) / 10 if len(p) > 31 and int(p[31]) > 0 else None
-                    imp_low = int(p[32]) / 10 if len(p) > 32 and int(p[32]) > 0 else None
+                for ts, weight, p, raw_rec in sorted(parsed_records, key=lambda x: x[0]):
+                    try:
+                        dt_str = datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S")
 
-                    # 檢查資料庫防重複
-                    with sqlite3.connect(self.storage.db_path) as conn:
-                        c = conn.cursor()
-                        c.execute("SELECT id FROM measurements WHERE timestamp = ? AND weight_kg = ?", (dt_str, weight))
-                        if c.fetchone():
+                        # 過濾誤測數據：小於 50kg 視為碰觸或物品放置，不予保留
+                        if weight < 50.0:
+                            self.log.w(f"   ⚠️ [跳過誤測數據] 體重 {weight:.1f}kg < 50kg 門檻，不予保留")
                             continue
 
-                    matched_user = self.user_mgr.find_user_by_weight(weight)
-                    user_name = matched_user.get("name") if matched_user else "未登錄"
-                    user_id = matched_user.get("id") if matched_user else None
+                        imp = int(p[31]) / 10 if len(p) > 31 and int(p[31]) > 0 else None
+                        imp_low = int(p[32]) / 10 if len(p) > 32 and int(p[32]) > 0 else None
 
-                    metrics = {}
-                    if matched_user and imp:
-                        metrics = self.user_mgr.calculate_metrics(weight, imp, matched_user, impedance_low=imp_low)
+                        # 檢查資料庫防重複
+                        with sqlite3.connect(self.storage.db_path) as conn:
+                            c = conn.cursor()
+                            c.execute("SELECT id FROM measurements WHERE timestamp = ? AND weight_kg = ?", (dt_str, weight))
+                            if c.fetchone():
+                                continue
 
-                    rec = {
-                        "timestamp_str": dt_str,
-                        "user_id": user_id,
-                        "user_name": user_name,
-                        "weight_kg": weight,
-                        "impedance_ohm": imp,
-                        "impedance_low_ohm": imp_low,
-                        "bmi": metrics.get("bmi"),
-                        "fat_percent": metrics.get("fat_percent"),
-                        "water_percent": metrics.get("water_percent"),
-                        "muscle_mass_kg": metrics.get("muscle_mass_kg"),
-                        "bone_mass_kg": metrics.get("bone_mass_kg"),
-                        "visceral_fat": metrics.get("visceral_fat"),
-                        "bmr_kcal_day": metrics.get("bmr_kcal_day"),
-                        "protein_percent": metrics.get("protein_percent"),
-                        "metabolic_age_years": metrics.get("metabolic_age_years"),
-                        "body_type_name": metrics.get("body_type_name"),
-                        "ideal_weight_kg": metrics.get("ideal_weight_kg"),
-                        "raw_data": raw_rec
-                    }
-                    self.storage.save_measurement(rec)
-                    saved_cnt += 1
-                except Exception as e:
-                    self.log.w(f"   [儲存離線資料異常]: {e}")
+                        matched_user = self.user_mgr.find_user_by_weight(weight)
+                        user_name = matched_user.get("name") if matched_user else "未登錄"
+                        user_id = matched_user.get("id") if matched_user else None
+
+                        metrics = {}
+                        if matched_user and imp:
+                            metrics = self.user_mgr.calculate_metrics(weight, imp, matched_user, impedance_low=imp_low)
+
+                        rec = {
+                            "timestamp_str": dt_str,
+                            "user_id": user_id,
+                            "user_name": user_name,
+                            "weight_kg": weight,
+                            "impedance_ohm": imp,
+                            "impedance_low_ohm": imp_low,
+                            "bmi": metrics.get("bmi"),
+                            "fat_percent": metrics.get("fat_percent"),
+                            "water_percent": metrics.get("water_percent"),
+                            "muscle_mass_kg": metrics.get("muscle_mass_kg"),
+                            "bone_mass_kg": metrics.get("bone_mass_kg"),
+                            "visceral_fat": metrics.get("visceral_fat"),
+                            "bmr_kcal_day": metrics.get("bmr_kcal_day"),
+                            "protein_percent": metrics.get("protein_percent"),
+                            "metabolic_age_years": metrics.get("metabolic_age_years"),
+                            "body_type_name": metrics.get("body_type_name"),
+                            "ideal_weight_kg": metrics.get("ideal_weight_kg"),
+                            "raw_data": raw_rec
+                        }
+                        self.storage.save_measurement(rec)
+                        saved_cnt += 1
+                    except Exception as e:
+                        self.log.w(f"   [儲存離線資料異常]: {e}")
             if saved_cnt > 0:
                 self.log.w(f"   💾 [自動入庫] 已成功將 {saved_cnt} 筆離線歷史數據寫入資料庫與儀表板！")
 

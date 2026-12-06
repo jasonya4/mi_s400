@@ -5,6 +5,14 @@ from datetime import datetime
 from typing import Optional, Dict, Any, List
 
 class StorageManager:
+    CSV_FIELDS = [
+        "timestamp", "user_id", "user_name", "weight_kg",
+        "impedance_ohm", "impedance_low_ohm", "bmi", "fat_percent",
+        "water_percent", "muscle_mass_kg", "bone_mass_kg", "visceral_fat",
+        "bmr_kcal_day", "protein_percent", "metabolic_age_years",
+        "body_type_name", "ideal_weight_kg", "raw_data",
+    ]
+
     def __init__(self, db_path: str = "data/measurements.db", export_csv: bool = True, csv_path: str = "data/measurements.csv"):
         self.db_path = db_path
         self.export_csv = export_csv
@@ -93,10 +101,19 @@ class StorageManager:
     def _append_csv(self, row: Dict[str, Any]):
         file_exists = os.path.exists(self.csv_path)
         with open(self.csv_path, mode="a", newline="", encoding="utf-8-sig") as f:
-            writer = csv.DictWriter(f, fieldnames=list(row.keys()))
+            writer = csv.DictWriter(f, fieldnames=self.CSV_FIELDS, extrasaction="ignore")
             if not file_exists:
                 writer.writeheader()
             writer.writerow(row)
+
+    def export_csv_file(self):
+        """從 SQLite 依時間順序重新匯出完整且欄位一致的 CSV 檔案。"""
+        records_asc = sorted(self.get_all_measurements(), key=lambda x: x["timestamp"])
+        with open(self.csv_path, mode="w", newline="", encoding="utf-8-sig") as f:
+            writer = csv.DictWriter(f, fieldnames=self.CSV_FIELDS, extrasaction="ignore")
+            writer.writeheader()
+            for r in records_asc:
+                writer.writerow(r)
 
     def get_recent(self, limit: int = 25) -> List[Dict[str, Any]]:
         with sqlite3.connect(self.db_path) as conn:
@@ -133,15 +150,8 @@ class StorageManager:
             conn.commit()
 
         if deleted > 0:
-            records = self.get_all_measurements()
-            records_asc = sorted(records, key=lambda x: x["timestamp"])
-            if self.export_csv and records_asc:
-                fieldnames = list(records_asc[0].keys())
-                with open(self.csv_path, mode="w", newline="", encoding="utf-8-sig") as f:
-                    writer = csv.DictWriter(f, fieldnames=fieldnames)
-                    writer.writeheader()
-                    for r in records_asc:
-                        writer.writerow(r)
+            if self.export_csv:
+                self.export_csv_file()
             self.export_data_files()
         return deleted
 
